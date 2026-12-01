@@ -1,0 +1,640 @@
+openapi: 3.0.3
+info:
+  title: Booking API
+  version: 1.0.0
+  description: |
+    REST API for an appointment-booking system (clinic, salon, coach...).
+
+    **Customers** (no login) browse services, see free time slots and book or cancel.
+    **The owner** (Bearer token) manages services, weekly working hours, holidays and booking statuses.
+
+    ### Good to know
+    - Times are in the business timezone (`Asia/Amman` by default). Responses use ISO 8601 with offset.
+    - `starts_at` accepts `2026-12-10 10:30` or ISO 8601 (`2026-12-10T10:30:00+03:00`).
+    - Overlapping bookings are impossible: the API only accepts a time that `availability` offers,
+      and re-checks it inside a locked transaction, so two simultaneous requests cannot both win.
+    - Every business-rule failure returns `{ "message": "...", "code": "..." }` with a stable `code`.
+    - Validation errors return `422` with `{ "message": "...", "errors": { field: [..] } }`.
+
+    ### Try it
+    Owner login for the seeded demo data: `owner@example.com` / `password`.
+    Call `POST /auth/login`, copy the token, press **Authorize** and paste it.
+servers:
+  - url: /api
+tags:
+  - name: Customer
+    description: Public endpoints, no authentication
+  - name: Auth
+    description: Owner authentication
+  - name: Admin - Services
+  - name: Admin - Schedule
+  - name: Admin - Bookings
+
+paths:
+  /services:
+    get:
+      tags: [Customer]
+      summary: List bookable services
+      responses:
+        '200':
+          description: Active services
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Service' }
+  /services/{service}:
+    get:
+      tags: [Customer]
+      summary: Get one service
+      parameters: [{ $ref: '#/components/parameters/ServiceId' }]
+      responses:
+        '200':
+          description: The service
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Service' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /services/{service}/availability:
+    get:
+      tags: [Customer]
+      summary: Free start times for a service on a day
+      description: |
+        Returns every start time that fits inside working hours, is not a holiday, does not overlap an
+        existing booking, and respects the minimum-notice and booking-window rules.
+        When the whole day is unavailable, `slots` is empty and `closed_reason` is `closed` or `holiday`.
+      parameters:
+        - { $ref: '#/components/parameters/ServiceId' }
+        - name: date
+          in: query
+          required: true
+          schema: { type: string, format: date, example: '2026-12-10' }
+      responses:
+        '200':
+          description: Available slots
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Availability' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /bookings:
+    post:
+      tags: [Customer]
+      summary: Create a booking
+      description: Rate limited to 10 requests per minute per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookingInput' }
+      responses:
+        '201':
+          description: Booking created (status `pending`). Keep the `reference`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Booking' }
+        '409':
+          description: The time is not available (taken, outside hours, holiday, past, or not on the slot grid)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { message: The requested time is not available., code: slot_unavailable }
+        '422': { $ref: '#/components/responses/Validation' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /bookings/{reference}:
+    get:
+      tags: [Customer]
+      summary: Look up a booking by its reference
+      parameters: [{ $ref: '#/components/parameters/Reference' }]
+      responses:
+        '200':
+          description: The booking
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Booking' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /bookings/{reference}/cancel:
+    post:
+      tags: [Customer]
+      summary: Cancel your own booking
+      description: Only future bookings that are still `pending` or `confirmed` can be cancelled.
+      parameters: [{ $ref: '#/components/parameters/Reference' }]
+      responses:
+        '200':
+          description: Cancelled booking
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Booking' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Cannot cancel (already cancelled, completed or started)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { message: This booking can no longer be cancelled., code: cannot_cancel }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Owner login
+      description: Rate limited to 5 attempts per minute per IP and email.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email, example: owner@example.com }
+                password: { type: string, example: password }
+      responses:
+        '200':
+          description: "Token to send as `Authorization: Bearer <token>`"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  token_type: { type: string, example: Bearer }
+        '401':
+          description: Wrong email or password
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { message: Invalid email or password., code: invalid_credentials }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current owner
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Owner profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: integer }
+                  name: { type: string }
+                  email: { type: string }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke the current token
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Logged out }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+
+  /admin/services:
+    get:
+      tags: [Admin - Services]
+      summary: List all services (including inactive)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Services
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminService' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      tags: [Admin - Services]
+      summary: Create a service
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AdminService' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /admin/services/{service}:
+    parameters: [{ $ref: '#/components/parameters/ServiceId' }]
+    get:
+      tags: [Admin - Services]
+      summary: Get a service
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The service
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AdminService' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin - Services]
+      summary: Update a service (send only the fields to change)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AdminService' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+    delete:
+      tags: [Admin - Services]
+      summary: Delete a service
+      description: "Fails with `service_has_bookings` if bookings exist; deactivate it instead (set is_active to false)."
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409':
+          description: Service has bookings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { message: "This service has bookings and cannot be deleted. Deactivate it instead.", code: service_has_bookings }
+
+  /admin/working-hours:
+    get:
+      tags: [Admin - Schedule]
+      summary: Weekly working hours
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: One entry per open weekday (0 = Sunday ... 6 = Saturday)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/WorkingHour' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    put:
+      tags: [Admin - Schedule]
+      summary: Replace the weekly schedule
+      description: Days that are not sent become closed days. The change is atomic.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hours]
+              properties:
+                hours:
+                  type: array
+                  items: { $ref: '#/components/schemas/WorkingHour' }
+            example:
+              hours:
+                - { day_of_week: 0, opens_at: '09:00', closes_at: '17:00' }
+                - { day_of_week: 1, opens_at: '09:00', closes_at: '17:00' }
+      responses:
+        '200':
+          description: The new schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/WorkingHour' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /admin/holidays:
+    get:
+      tags: [Admin - Schedule]
+      summary: List holidays
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Holidays
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Holiday' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+    post:
+      tags: [Admin - Schedule]
+      summary: Add a holiday (the whole day becomes unavailable)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [date]
+              properties:
+                date: { type: string, format: date, example: '2026-12-25' }
+                reason: { type: string, example: Holiday }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Holiday' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /admin/holidays/{id}:
+    delete:
+      tags: [Admin - Schedule]
+      summary: Remove a holiday
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '204': { description: Removed }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /admin/bookings:
+    get:
+      tags: [Admin - Bookings]
+      summary: List bookings (paginated, 20 per page)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/BookingStatus' }
+        - { name: date, in: query, description: A single day, schema: { type: string, format: date } }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: Bookings ordered by start time
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Booking' }
+                  links: { type: object }
+                  meta: { type: object }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/Validation' }
+  /admin/bookings/{id}:
+    get:
+      tags: [Admin - Bookings]
+      summary: Get a booking
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/BookingId' }]
+      responses:
+        '200':
+          description: The booking
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Booking' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/bookings/{id}/confirm:
+    patch:
+      tags: [Admin - Bookings]
+      summary: Confirm a pending booking
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/BookingId' }]
+      responses:
+        '200': { $ref: '#/components/responses/BookingUpdated' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/InvalidTransition' }
+  /admin/bookings/{id}/complete:
+    patch:
+      tags: [Admin - Bookings]
+      summary: Mark a confirmed booking as completed
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/BookingId' }]
+      responses:
+        '200': { $ref: '#/components/responses/BookingUpdated' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/InvalidTransition' }
+  /admin/bookings/{id}/cancel:
+    patch:
+      tags: [Admin - Bookings]
+      summary: Cancel a pending or confirmed booking (frees the slot)
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/BookingId' }]
+      responses:
+        '200': { $ref: '#/components/responses/BookingUpdated' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '422': { $ref: '#/components/responses/InvalidTransition' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    ServiceId:
+      name: service
+      in: path
+      required: true
+      schema: { type: integer, example: 2 }
+    BookingId:
+      name: id
+      in: path
+      required: true
+      description: Numeric booking id (admin) 
+      schema: { type: integer }
+    Reference:
+      name: reference
+      in: path
+      required: true
+      description: The code returned when the booking was created
+      schema: { type: string, example: K7M2XQ9PTA }
+  responses:
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { message: Resource not found., code: not_found }
+    Unauthenticated:
+      description: Missing or invalid token
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string, example: Unauthenticated. }
+    Validation:
+      description: Validation failed
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string }
+              errors:
+                type: object
+                additionalProperties:
+                  type: array
+                  items: { type: string }
+    TooManyRequests:
+      description: Rate limit exceeded
+    InvalidTransition:
+      description: The booking's current status does not allow this change
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { message: A cancelled booking cannot become confirmed., code: invalid_status_transition }
+    BookingUpdated:
+      description: Updated booking
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/Booking' }
+  schemas:
+    Error:
+      type: object
+      properties:
+        message: { type: string }
+        code: { type: string }
+    BookingStatus:
+      type: string
+      enum: [pending, confirmed, cancelled, completed]
+      description: |
+        pending -> confirmed -> completed. pending or confirmed -> cancelled. Cancelled and completed are final.
+    Service:
+      type: object
+      properties:
+        id: { type: integer, example: 2 }
+        name: { type: string, example: Consultation }
+        description: { type: string, nullable: true }
+        duration_minutes: { type: integer, example: 30 }
+        price: { type: number, example: 20 }
+    AdminService:
+      allOf:
+        - $ref: '#/components/schemas/Service'
+        - type: object
+          properties:
+            is_active: { type: boolean }
+    ServiceInput:
+      type: object
+      required: [name, duration_minutes, price]
+      properties:
+        name: { type: string, example: Deep clean }
+        description: { type: string, nullable: true }
+        duration_minutes: { type: integer, minimum: 5, maximum: 480, example: 45 }
+        price: { type: number, minimum: 0, example: 40 }
+        is_active: { type: boolean }
+    Slot:
+      type: object
+      properties:
+        starts_at: { type: string, format: date-time, example: '2026-12-10T09:00:00+03:00' }
+        ends_at: { type: string, format: date-time, example: '2026-12-10T09:30:00+03:00' }
+        time: { type: string, example: '09:00' }
+    Availability:
+      type: object
+      properties:
+        date: { type: string, format: date, example: '2026-12-10' }
+        timezone: { type: string, example: Asia/Amman }
+        service:
+          type: object
+          properties:
+            id: { type: integer }
+            name: { type: string }
+            duration_minutes: { type: integer }
+        closed_reason:
+          type: string
+          nullable: true
+          enum: [closed, holiday]
+          description: null when the business is open that day
+        slots:
+          type: array
+          items: { $ref: '#/components/schemas/Slot' }
+    BookingInput:
+      type: object
+      required: [service_id, starts_at, customer_name, customer_phone]
+      properties:
+        service_id: { type: integer, example: 2 }
+        starts_at: { type: string, example: '2026-12-10 10:30', description: A time returned by the availability endpoint }
+        customer_name: { type: string, example: Sara Ahmad }
+        customer_phone: { type: string, example: '0791234567' }
+        customer_email: { type: string, format: email, nullable: true }
+        notes: { type: string, nullable: true, maxLength: 500 }
+    Booking:
+      type: object
+      properties:
+        id: { type: integer, description: Only in admin responses }
+        reference: { type: string, example: K7M2XQ9PTA }
+        status: { $ref: '#/components/schemas/BookingStatus' }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        customer_name: { type: string }
+        customer_phone: { type: string }
+        customer_email: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        service: { $ref: '#/components/schemas/Service' }
+        created_at: { type: string, format: date-time }
+    WorkingHour:
+      type: object
+      required: [day_of_week, opens_at, closes_at]
+      properties:
+        day_of_week: { type: integer, minimum: 0, maximum: 6, description: 0 = Sunday }
+        opens_at: { type: string, example: '09:00' }
+        closes_at: { type: string, example: '17:00' }
+    Holiday:
+      type: object
+      properties:
+        id: { type: integer }
+        date: { type: string, format: date }
+        reason: { type: string, nullable: true }
